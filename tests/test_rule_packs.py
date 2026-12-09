@@ -22,14 +22,6 @@ ACTION = REPO / ".github" / "actions" / "enqrypta-opengrep"
 RULES = ACTION / "rules"
 FIXTURES = REPO / "tests" / "rules"
 LANGUAGE_PACKS = ("inventory", "misuse")
-LANGUAGES = {
-    "java": {"*.java"},
-    "python": {"*.py"},
-    "go": {"*.go"},
-    "javascript": {"*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.mts", "*.cts"},
-    "rust": {"*.rs"},
-    "php": {"*.php"},
-}
 # Algorithms the backend catalog classifies into a known family. Inventory
 # findings become crypto assets, so a new name here needs a catalog entry first.
 INVENTORY_ALGORITHMS = {
@@ -47,6 +39,7 @@ V6_FALLBACK_IDS = {
     "enqrypta.crypto.classical-key-establishment", "enqrypta.crypto.classical-signature",
     "enqrypta.crypto.pqc-kem-catalog", "enqrypta.crypto.pqc-signature-catalog",
 }
+FALLBACK_IDS = V6_FALLBACK_IDS | {"enqrypta.crypto.rsa-signature"}
 # Prose and lockfiles mention algorithm names without using them.
 NON_CODE_GLOBS = {"*.md", "*.mdx", "*.rst", "*.txt", "*.lock", "*.sum", "package-lock.json"}
 ARTIFACT_RULES = RULES / "artifacts" / "generic.yml"
@@ -58,6 +51,9 @@ def load_normalizer():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+LANGUAGES = load_normalizer().LANGUAGE_PACK_GLOBS
 
 
 def pack_rules() -> list[tuple[str, str, dict]]:
@@ -139,14 +135,14 @@ def test_every_language_pack_rule_has_positive_and_negative_fixtures():
         assert annotations == {"ruleid", "ok"}, f"{rule['id']}: {sorted(annotations)}"
 
 
-def test_fallback_keeps_v6_rule_ids_and_skips_language_pack_files():
+def test_fallback_keeps_v6_rule_ids_and_sweeps_every_code_file():
     rules = yaml.safe_load((RULES / "fallback" / "generic.yml").read_text())["rules"]
-    language_globs = set().union(*LANGUAGES.values())
-    assert {rule["id"] for rule in rules} == V6_FALLBACK_IDS
+    assert {rule["id"] for rule in rules} == FALLBACK_IDS
     for rule in rules:
         assert rule["languages"] == ["generic"]
         assert "pattern-regex" in rule
-        assert set(rule["paths"]["exclude"]) == language_globs | NON_CODE_GLOBS
+        assert rule["metadata"]["detection"] == "name-match"
+        assert set(rule["paths"]["exclude"]) == NON_CODE_GLOBS
 
 
 # ── corpus checks with the pinned Opengrep binary ─────────────────────────
@@ -184,7 +180,7 @@ def test_opengrep_corpus_passes_for_every_language_pack_rule():
 
 
 @needs_opengrep
-def test_scanning_the_corpus_normalizes_and_skips_fallback_rules(tmp_path):
+def test_scanning_the_corpus_normalizes_and_keeps_only_uncovered_name_matches(tmp_path):
     normalizer = load_normalizer()
     # Explicit file targets: directory scans skip ``tests/`` by Opengrep's default ignores.
     fixtures = sorted(
@@ -195,10 +191,12 @@ def test_scanning_the_corpus_normalizes_and_skips_fallback_rules(tmp_path):
     raw = opengrep("--config", RULES.relative_to(REPO).as_posix(), *fixtures)
     assert raw["errors"] == []
     findings = [normalizer.normalize_result(result, REPO) for result in raw["results"]]
-    normalizer.assign_site_keys(raw["results"], findings)
+    results, findings = normalizer.drop_redundant_name_matches(raw["results"], findings)
+    normalizer.assign_site_keys(results, findings)
 
-    rule_ids = {finding["rule_id"] for finding in findings}
-    assert rule_ids.isdisjoint(V6_FALLBACK_IDS)
+    # Name matches left in the corpus (annotation comments name algorithms) are low confidence.
+    assert all(f["confidence"] <= 0.5 for f in findings if f["rule_id"] in FALLBACK_IDS)
+    rule_ids = {finding["rule_id"] for finding in findings} - FALLBACK_IDS
     # The API fingerprints findings by rule and location, so a rule reporting
     # the same line twice would be merged into one stored finding.
     locations = [(f["rule_id"], f["file_path"], f["line_start"]) for f in findings]
@@ -208,6 +206,30 @@ def test_scanning_the_corpus_normalizes_and_skips_fallback_rules(tmp_path):
         rule["id"]: set(rule["metadata"].get("parameters", [])) for _, _, rule in pack_rules()
     }
     for finding in findings:
-        assert set(finding.get("unresolved_parameters", [])) <= declared[finding["rule_id"]]
+        assert set(finding.get("unresolved_parameters", [])) <= declared.get(
+            finding["rule_id"], set()
+        )
         assert (finding["finding_kind"] == "misuse") == ("cwe" in finding)
         assert re.fullmatch(r"[0-9a-f]{64}", finding["site_key"])
+
+
+@needs_opengrep
+def test_name_sweep_reports_unknown_apis_and_defers_to_language_packs(tmp_path):
+    normalizer = load_normalizer()
+    (tmp_path / "app.py").write_text(
+        "from Crypto.PublicKey import RSA\n"
+        "key = RSA.generate(2048)\n"
+        'token = jwt.encode(claims, signing_key, algorithm="RS256")\n'
+    )
+    (tmp_path / "App.kt").write_text('val gen = KeyPairGenerator.getInstance("RSA")\n')
+    raw = opengrep("--config", str(RULES), str(tmp_path / "app.py"), str(tmp_path / "App.kt"))
+    findings = [normalizer.normalize_result(result, tmp_path) for result in raw["results"]]
+    _, findings = normalizer.drop_redundant_name_matches(raw["results"], findings)
+    found = {(f["file_path"], f["line_start"], f["rule_id"], f["confidence"]) for f in findings}
+
+    assert found == {
+        ("app.py", 1, "enqrypta.crypto.rsa", 0.5),  # the import names RSA; the pack has no rule
+        ("app.py", 2, "enqrypta.crypto.python.rsa-keygen", 0.9),  # the name match here is dropped
+        ("app.py", 3, "enqrypta.crypto.rsa-signature", 0.5),  # library the pack does not know
+        ("App.kt", 1, "enqrypta.crypto.rsa", 0.75),  # other languages keep their confidence
+    }

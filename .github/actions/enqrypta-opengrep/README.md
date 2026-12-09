@@ -85,7 +85,7 @@ Tag v10 only after the API that accepts `3.1` is deployed.
 | `rules/inventory/<language>.yml` | Crypto API calls in Java, Python, Go, JS/TS, Rust and PHP: algorithm, purpose (`usage`) and parameters |
 | `rules/misuse/<language>.yml` | Weak ciphers (DES, 3DES, RC4, Blowfish), ECB, MD5/SHA-1 in signatures or MACs, non-crypto RNG for secrets, random tokens under 16 bytes, constant IVs and keys, disabled TLS verification, TLS below 1.2. Each carries a CWE. PHP adds more (below) |
 | `rules/artifacts/generic.yml` | PEM blocks, OpenSSH public keys and JWTs in any file, classified by the classification API (below) |
-| `rules/fallback/generic.yml` | The v1–v6 name-based regex rules, unchanged IDs, for other source and config files (Kotlin, C#, C/C++, YAML, ...). Files of the six languages are excluded, as are prose and lockfiles (`*.md`, `*.txt`, `*.lock`, ...), where an algorithm name is a mention, not a use |
+| `rules/fallback/generic.yml` | The v1–v6 name-based regex rules (unchanged IDs) plus JOSE algorithm names, on every file except prose and lockfiles (`*.md`, `*.txt`, `*.lock`, ...), where an algorithm name is a mention, not a use. In Java, Python, Go, JS/TS, Rust and PHP files a match on a line a pack inventory finding reports is dropped, and the rest are confidence 0.5: an API the pack does not know, or only a mention. Other files keep the rule's confidence |
 
 Inventory rules only emit algorithms the API's catalog classifies (RSA, ECDSA,
 ECDH, X25519, Ed25519, DH, AES, SHA-1, MD5, ML-KEM, ML-DSA, CSPRNG,

@@ -93,6 +93,14 @@ and `token_purpose` to `assessment_evidence`. Inputs and outputs are unchanged.
 The first v10 scan adds `CSPRNG` and `AWS-KMS-RANDOM` assets; lineage records the
 rule change as a reclassification, not a code change.
 
+v10 also runs the v1–v6 name-based rules on Java, Python, Go, JS/TS, Rust and PHP
+files again, to catch crypto from libraries the packs have no pattern for. A name
+match on a line a pack inventory finding already reports is dropped; the rest in
+those files are reported at confidence 0.5. Other languages keep their findings
+and confidence. A new rule, `enqrypta.crypto.rsa-signature`, matches JOSE
+`RS256`/`PS256` names; `ES256`-style and `EdDSA` names join the existing ECDSA and
+classical-signature rules.
+
 Release order:
 
 1. Deploy the API that accepts schema `3.1` (it keeps accepting `2.0` and `3.0`

@@ -740,3 +740,44 @@ def test_token_purpose_prefers_a_bound_target(tmp_path):
     )
     finding = normalizer.normalize_result(raw, tmp_path)
     assert finding["assessment_evidence"]["token_purpose"] == "session_token"
+
+
+def name_match(source: str, *, path: str, rule_id: str = "enqrypta.crypto.rsa") -> dict:
+    raw = result("RSA", source, rule_id=rule_id, path=path)
+    raw["extra"]["metadata"]["detection"] = "name-match"
+    return raw
+
+
+def test_name_match_is_low_confidence_only_in_language_pack_files(tmp_path):
+    normalizer = load_script("normalize")
+    in_pack = normalizer.normalize_result(name_match("RSA", path="src/a.ts"), tmp_path)
+    elsewhere = normalizer.normalize_result(name_match("RSA", path="src/A.kt"), tmp_path)
+    precise = normalizer.normalize_result(result("RSA", "RSA", path="src/a.ts"), tmp_path)
+
+    assert in_pack["confidence"] == 0.5
+    assert elsewhere["confidence"] == precise["confidence"] == 0.9
+
+
+def test_name_match_is_dropped_where_a_pack_finding_or_itself_covers_the_line(tmp_path):
+    normalizer = load_script("normalize")
+    pack = result("RSA", "RSA.generate(2048)", rule_id="enqrypta.crypto.python.rsa-keygen")
+    pack["extra"]["metadata"]["language"] = "python"
+    misuse = result("RSA", "RSA.generate(1024)", rule_id="enqrypta.misuse.python.weak-key-size",
+                    path="src/other.py")
+    misuse["extra"]["metadata"].update(language="python", finding_kind="misuse", cwe="CWE-326")
+    raws = [
+        pack,
+        name_match("RSA", path="src/crypto.py"),  # same file and line as pack: dropped
+        name_match("RSA", path="src/elsewhere.py"),  # no pack finding there: kept
+        misuse,
+        name_match("RSA", path="src/other.py"),  # misuse is not an asset: kept
+        name_match("RSA", path="src/other.py"),  # same rule and line again: dropped
+    ]
+    findings = [normalizer.normalize_result(raw, tmp_path) for raw in raws]
+
+    kept_results, kept = normalizer.drop_redundant_name_matches(raws, findings)
+
+    assert [f["file_path"] for f in kept] == [
+        "src/crypto.py", "src/elsewhere.py", "src/other.py", "src/other.py"
+    ]
+    assert kept_results == [raws[0], raws[2], raws[3], raws[4]]

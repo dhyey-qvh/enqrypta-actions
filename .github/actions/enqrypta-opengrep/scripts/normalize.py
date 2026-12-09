@@ -8,7 +8,8 @@ import os
 import re
 import sys
 from collections import defaultdict
-from pathlib import Path
+from fnmatch import fnmatch
+from pathlib import Path, PurePosixPath
 
 SCHEMA_VERSION = "3.1"
 SITE_KEY_VERSION = "site-v2"
@@ -105,6 +106,18 @@ REQUIRED_METADATA = {
     "confidence",
 }
 SEVERITY = {"ERROR": "high", "WARNING": "med", "INFO": "low"}
+# Files each language pack parses (rules/inventory/<language>.yml).
+LANGUAGE_PACK_GLOBS = {
+    "java": {"*.java"},
+    "python": {"*.py"},
+    "go": {"*.go"},
+    "javascript": {"*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.mts", "*.cts"},
+    "rust": {"*.rs"},
+    "php": {"*.php"},
+}
+# A name match left in a language-pack file is an API the pack does not know,
+# or only a mention (comment, log text), so it is reported at low confidence.
+NAME_MATCH_CONFIDENCE_IN_PACK_FILES = 0.5
 EXACT_ALGORITHM_PATTERNS = {
     "RSA": re.compile(r"(?i)\bRSA[-_ ]?(?:1024|2048|3072|4096)\b"),
     "ECDH": re.compile(
@@ -443,6 +456,8 @@ def normalize_result(result: dict, workspace: Path | None = None) -> dict:
         "severity": SEVERITY.get(str(extra.get("severity", "WARNING")).upper(), "med"),
         "confidence": float(metadata["confidence"]),
     }
+    if is_name_match(result) and in_language_pack(finding["file_path"]):
+        finding["confidence"] = min(finding["confidence"], NAME_MATCH_CONFIDENCE_IN_PACK_FILES)
     evidence = {
         "cryptographic_role": str(metadata["primitive"]),
     }
@@ -505,6 +520,43 @@ def normalize_result(result: dict, workspace: Path | None = None) -> dict:
     if unresolved:
         finding["unresolved_parameters"] = unresolved
     return finding
+
+
+def is_name_match(result: dict) -> bool:
+    return ((result.get("extra") or {}).get("metadata") or {}).get("detection") == "name-match"
+
+
+def in_language_pack(file_path: str) -> bool:
+    name = PurePosixPath(file_path).name
+    return any(fnmatch(name, glob) for globs in LANGUAGE_PACK_GLOBS.values() for glob in globs)
+
+
+def drop_redundant_name_matches(
+    results: list[dict], findings: list[dict]
+) -> tuple[list[dict], list[dict]]:
+    """Drop name matches that would only repeat another finding.
+
+    - On a line a language-pack inventory finding reports: that finding is the
+      same asset with resolved evidence.
+    - A second match of the same rule on the same lines (``AES ... AES``): the
+      API stores one finding per rule and line.
+    """
+    covered = {
+        (finding["file_path"], line)
+        for result, finding in zip(results, findings, strict=True)
+        if finding["language"] and finding["finding_kind"] == "inventory"
+        for line in range(finding["line_start"], finding["line_end"] + 1)
+    }
+    kept, seen = [], set()
+    for result, finding in zip(results, findings, strict=True):
+        if is_name_match(result):
+            lines = range(finding["line_start"], finding["line_end"] + 1)
+            site = (finding["rule_id"], finding["file_path"], lines)
+            if site in seen or any((finding["file_path"], line) in covered for line in lines):
+                continue
+            seen.add(site)
+        kept.append((result, finding))
+    return [r for r, _ in kept], [f for _, f in kept]
 
 
 def site_text(result: dict) -> str:
@@ -597,6 +649,7 @@ def main() -> None:
     raw = json.loads(Path(args.input).read_text())
     results = raw.get("results", [])
     findings = [normalize_result(result, workspace) for result in results]
+    results, findings = drop_redundant_name_matches(results, findings)
     assign_site_keys(results, findings)
     assign_file_blob_shas(findings, workspace.resolve())
     sys.path.insert(0, str(Path(__file__).resolve().parent))
